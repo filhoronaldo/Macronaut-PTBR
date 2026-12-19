@@ -186,10 +186,10 @@ fn tip_for(item: &Item) -> String {
     if item.emits == "frame" {
         // The maintainer, 15 Dec: the wrap only happens with steps selected, which
         // read as inconsistent while nothing said so.
-        return "Adicionar uma caixa de comentário  \\u{b7}  selecione etapas primeiro para agrupá-las".into();
+        return "Adicionar uma caixa de comentário  ·  selecione etapas primeiro para agrupá-las".into();
     }
     format!(
-        "Adicionar etapa {}  \\u{b7}  arraste para posicioná-la no painel",
+        "Adicionar etapa {}  ·  arraste para posicioná-la no painel",
         item.label
     )
 }
