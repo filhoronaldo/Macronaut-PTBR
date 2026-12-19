@@ -1,0 +1,148 @@
+name: Downloads badge
+
+# Counts every download of the app (Macronaut.exe and the Setup installer) over
+# all releases, drafts included, plus SourceForge, and writes a shields.io
+# endpoint file to the `badges` branch. update.json, LICENSE and the notices
+# are left out: update.json is fetched by every update check, not a download.
+#
+# Commits are made as gtjevptje: GitHub lists the authors on these branches
+# as contributors on the front page, and the bot showed up there (8 Dec 2026).
+#
+# It also draws every README badge as a plain SVG into `badges/` on gh-pages
+# (8 Dec 2026). GitHub shows README images through its camo proxy, which gives
+# up after about 4 seconds; live shields.io badges often take longer, so the
+# release, release-date and downloads badges showed as broken images on the
+# public page some of the time. The README points at
+# https://gtjevptje.github.io/Macronaut/badges/*.svg instead, which camo reads
+# in milliseconds. The slow fetch happens here, with retries, and a badge that
+# cannot be fetched keeps its last good file.
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: downloads-badge
+
+jobs:
+  badge:
+    name: Count and publish
+    # Only the public repository has the releases; elsewhere it does nothing.
+    if: github.repository == 'gtjevptje/Macronaut'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Count downloads
+        id: count
+        uses: actions/github-script@v7
+        with:
+          script: |
+            // BEGIN count
+            const isApp = (name) =>
+              name === "Macronaut.exe" ||
+              (name.startsWith("Macronaut-Setup") && name.endsWith(".exe"));
+            const appDownloads = (releases) =>
+              releases
+                .flatMap((r) => r.assets || [])
+                .filter((a) => isApp(a.name))
+                .reduce((sum, a) => sum + a.download_count, 0);
+            // Exact under 1000, then one decimal, rounded down so the badge
+            // never claims more than there is: 2201 -> "2.2k", 1999 -> "1.9k".
+            const short = (n) => {
+              if (n < 1000) return String(n);
+              if (n < 1000000) return (Math.floor(n / 100) / 10).toFixed(1) + "k";
+              return (Math.floor(n / 100000) / 10).toFixed(1) + "M";
+            };
+            // END count
+            const { owner, repo } = context.repo;
+            const releases = await github.paginate(github.rest.repos.listReleases, {
+              owner, repo, per_page: 100,
+            });
+            const drafts = releases.filter((r) => r.draft).length;
+            const fromGitHub = appDownloads(releases);
+            const today = new Date().toISOString().slice(0, 10);
+            const sfUrl = "https://sourceforge.net/projects/macronaut/files/stats/json" +
+              `?start_date=2026-11-30&end_date=${today}`;
+            const sf = await fetch(sfUrl);
+            if (!sf.ok) {
+              core.setFailed(`SourceForge answered ${sf.status}; the badge keeps its last value`);
+              return;
+            }
+            const fromSourceForge = Number((await sf.json()).total);
+            if (!Number.isFinite(fromSourceForge)) {
+              core.setFailed("SourceForge sent no total; the badge keeps its last value");
+              return;
+            }
+            const total = fromGitHub + fromSourceForge;
+            core.info(`releases ${releases.length} (drafts ${drafts}), ` +
+              `GitHub ${fromGitHub}, SourceForge ${fromSourceForge}, total ${total}`);
+            core.setOutput("short", short(total));
+            core.setOutput("json", JSON.stringify({
+              schemaVersion: 1, label: "downloads", message: short(total),
+              color: "7c5cff", cacheSeconds: 300,
+            }));
+
+      - name: Write to the badges branch
+        env:
+          BADGE: ${{ steps.count.outputs.json }}
+          TOKEN: ${{ github.token }}
+        run: |
+          url="https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if git clone --quiet --depth 1 --branch badges "$url" out; then
+            cd out
+          else
+            mkdir out && cd out && git init --quiet -b badges && git remote add origin "$url"
+          fi
+          printf '%s\n' "$BADGE" > downloads.json
+          git add downloads.json
+          if git diff --cached --quiet; then
+            echo "unchanged: $BADGE"
+            exit 0
+          fi
+          git -c user.name="gtjevptje" \
+              -c user.email="gtjevptje@users.noreply.github.com" \
+              commit --quiet -m "downloads: $(jq -r .message downloads.json)"
+          git push --quiet origin badges
+          echo "published: $BADGE"
+
+      - name: Draw the README badges on gh-pages
+        # Also when the count failed: the other badges still refresh, and the
+        # downloads badge keeps its last good file.
+        if: always()
+        env:
+          DOWNLOADS: ${{ steps.count.outputs.short }}
+          TOKEN: ${{ github.token }}
+        run: |
+          url="https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git clone --quiet --depth 1 --branch gh-pages "$url" site
+          mkdir -p site/badges
+          repo="$GITHUB_REPOSITORY"; c=7c5cff
+          fetch() {  # name url
+            if curl -fsSL --retry 4 --retry-all-errors --retry-delay 5 --max-time 40                  -o badge.svg "$2" && head -c 300 badge.svg | grep -q '<svg'; then
+              cp badge.svg "site/badges/$1.svg"
+            else
+              echo "::warning::badge $1 not refreshed, keeping the last one"
+            fi
+          }
+          fetch latest   "https://img.shields.io/github/v/release/$repo?label=latest&color=$c"
+          fetch released "https://img.shields.io/github/release-date/$repo?label=released&color=$c"
+          if [ -n "$DOWNLOADS" ]; then
+            fetch downloads "https://img.shields.io/badge/downloads-$DOWNLOADS-$c"
+          fi
+          fetch rust     "https://img.shields.io/badge/written%20in-Rust-$c"
+          fetch licence  "https://img.shields.io/badge/licence-GPL--3.0--or--later-$c"
+          cd site
+          git add badges
+          if git diff --cached --quiet; then
+            echo "badges unchanged"
+            exit 0
+          fi
+          git -c user.name="gtjevptje"               -c user.email="gtjevptje@users.noreply.github.com"               commit --quiet -m "badges: refresh"
+          # The site publish pushes to gh-pages too; rebase once if it raced us.
+          git push --quiet origin gh-pages || { git pull --quiet --rebase origin gh-pages && git push --quiet origin gh-pages; }
+          ls badges
